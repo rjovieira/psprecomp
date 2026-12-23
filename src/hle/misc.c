@@ -8,9 +8,6 @@
  */
 
 #include "psprecomp/hle.h"
-#if PSPRECOMP_REAL_THREADS
-#include "host_thread.h"
-#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -303,8 +300,7 @@ static void hle_OutputPanned(void) {
  * behind now catches up without waiting, as it would against a real queue.
  * Inline mode keeps the virtual-time wait. */
 #if PSPRECOMP_REAL_THREADS
-/* The scheduler's clock: timespec_get is missing from MinGW's msvcrt. */
-static uint64_t host_now_us(void) { return host_deadline_us(); }
+static uint64_t host_now_us(void) { return psp_threadman_host_us(); }
 static uint64_t g_audio_due_us[AUDIO_CHANNELS];
 #endif
 

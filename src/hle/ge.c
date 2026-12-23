@@ -60,6 +60,8 @@
 #define GE_ABE          0x21
 #define GE_ATE          0x22
 #define GE_ZTE          0x23
+#define GE_CULLFACE     0x1D
+#define GE_CULL         0x9B
 #define GE_ZSCALE       0x44
 #define GE_ZPOS         0x47
 #define GE_RNORM        0x51
@@ -145,6 +147,7 @@ static uint64_t g_unsupported;     /* vertices in a format we do not read */
 /* Draw state handed to the backend with every primitive, and the raw words it
  * is decoded from where one value spans two commands. */
 static psp_draw_state g_ds;
+static int g_cull_on, g_cull_dir;   /* CULLFACE enable, CULL argument bit 0 */
 static uint32_t g_tbp, g_tbw, g_cbp, g_psm;
 static uint8_t  g_clut[1024];      /* the GE's CLUT cache, filled by CLOAD */
 /* A vertex with no colour takes the material colour: AMC's RGB, AMA's alpha. */
@@ -350,6 +353,7 @@ void psp_ge_reset(void) {
     g_ds.sc_x1 = 479;
     g_ds.sc_y1 = 271;
     g_ds.zwrite = 1;
+    g_cull_on = g_cull_dir = 0;
     memset(&g_lt, 0, sizeof g_lt);
     g_zbp = g_zbw = 0;
     xf_reset();
@@ -608,6 +612,11 @@ static void draw_prim(uint32_t type, uint32_t count) {
             fprintf(stderr, "  v%u (%d,%d,%.0f) rgba %08X uv %.1f %.1f texel %08X\n", k, v[k].x, v[k].y,
                     (double)v[k].z, v[k].rgba, v[k].u, v[k].v, psp_tex_fetch(&g_ds, (int)v[k].u, (int)v[k].v));
     }
+    /* CULL 0 drops faces that wind clockwise on the screen (y down: the
+     * rasterizer's area > 0), CULL 1 counter-clockwise ones. The other way
+     * round, Bomberman's stages lose the sides of every block. Through mode
+     * is 2D and never culled. */
+    g_ds.cull = g_cull_on && !VT_THROUGH(g_ge.vtype) ? (g_cull_dir ? -1 : 1) : 0;
     if (n) psp_render_current()->draw((int)type, v, (int)n, &g_ds);
 }
 
@@ -749,6 +758,8 @@ static void run_list(ge_queue *q) {
         /* Depth. The buffer is 16 bits per pixel in VRAM; ZBW carries the
          * address's high byte like FBW does. */
         case GE_ZTE:    g_ds.ztest = arg & 1; break;
+        case GE_CULLFACE: g_cull_on = (int)(arg & 1); break;
+        case GE_CULL:     g_cull_dir = (int)(arg & 1); break;
         case GE_ZTST:   g_ds.zfunc = (int)(arg & 7); break;
         case GE_ZMSK:   g_ds.zwrite = !(arg & 1); break;
         case GE_ZSCALE: g_xf.zscale = f24(arg); break;

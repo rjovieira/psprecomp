@@ -357,8 +357,8 @@ static int edge(const psp_vertex *p, const psp_vertex *q, int x, int y) {
 
 /* Barycentric fill with integer edge functions, so a shared edge belongs to
  * exactly one triangle: adjacent geometry neither double-draws nor leaves
- * seams. Both windings are accepted — back-face culling is not implemented, and
- * rejecting one winding would silently drop half of any real model. Colour is
+ * seams. Both windings rasterise; st->cull drops one of them when the game asked
+ * for back-face culling (the sign of `area` is the winding). Colour is
  * interpolated when the shade model is Gouraud; flat uses the last vertex. */
 static void sw_tri(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c,
                    const psp_draw_state *st) {
@@ -374,7 +374,7 @@ static void sw_tri(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c
     if (maxy > 271) maxy = 271;
 
     const int area = edge(a, b, c->x, c->y);
-    if (area == 0) return;
+    if (area == 0 || (st->cull > 0 && area > 0) || (st->cull < 0 && area < 0)) return;
     const float inv = 1.0f / (float)area;
     /* Coverage is decided on the integer grid; attributes are sampled at the
      * pixel centre, half a pixel on, as the GE does. Sampled at the corner, a
@@ -433,7 +433,9 @@ static void sw_draw(int prim, const psp_vertex *v, int count, const psp_draw_sta
         for (int i = 0; i + 2 < count; i += 3) sw_tri(&v[i], &v[i + 1], &v[i + 2], st);
         break;
     case PSP_PRIM_TRIANGLE_STRIP:
-        for (int i = 0; i + 2 < count; i++) sw_tri(&v[i], &v[i + 1], &v[i + 2], st);
+        for (int i = 0; i + 2 < count; i++)      /* odd ones reversed: one winding for the strip */
+            if (i & 1) sw_tri(&v[i + 1], &v[i], &v[i + 2], st);
+            else       sw_tri(&v[i], &v[i + 1], &v[i + 2], st);
         break;
     case PSP_PRIM_TRIANGLE_FAN:
         for (int i = 1; i + 1 < count; i++) sw_tri(&v[0], &v[i], &v[i + 1], st);

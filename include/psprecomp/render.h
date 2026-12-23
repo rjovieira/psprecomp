@@ -87,6 +87,12 @@ typedef struct {
     int      zwrite;         /* !ZMSK */
     uint32_t zaddr;          /* ZBP/ZBW, in VRAM; 16 bits per pixel */
     int      zbw;            /* ZBW: width in pixels */
+
+    /* Back-face culling (CULLFACE enable, CULL direction), transformed
+     * triangles only: the sign of the screen-space edge function (the
+     * rasterizer's `area`) to drop -- +1, -1, or 0 for none. Odd triangles of
+     * a strip are handed over reversed, so all faces of a strip agree. */
+    int      cull;
 } psp_draw_state;
 
 typedef struct {

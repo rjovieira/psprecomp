@@ -16,6 +16,7 @@
 
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #ifdef _WIN32
@@ -194,7 +195,15 @@ static uint32_t sd_run(uint32_t p) {
 static void hle_SavedataInitStart(void) {
     const uint32_t p = psp_arg(0);
     if (!p) { psp_ret(SD_ERR_PARAM); return; }
-    psp_write32(p + DLG_RESULT, sd_run(p));
+    const uint32_t r = sd_run(p);
+    psp_write32(p + DLG_RESULT, r);
+    if (getenv("PSPRECOMP_TRACE_HLE")) {
+        char game[14] = {0}, save[21] = {0};
+        psp_mem_read_block(game, p + SD_GAMENAME, 13);
+        psp_mem_read_block(save, p + SD_SAVENAME, 20);
+        fprintf(stderr, "savedata: mode %u game \"%s\" save \"%s\" -> 0x%08X\n",
+                psp_read32(p + SD_MODE), game, save, r);
+    }
     g_sd_status = ST_INIT;
     psp_ret(0);
 }

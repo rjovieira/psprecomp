@@ -11,9 +11,6 @@
  */
 
 #include "psprecomp/hle.h"
-#if PSPRECOMP_REAL_THREADS
-#include "host_thread.h"
-#endif
 #include "psprecomp/render.h"
 
 #include <time.h>
@@ -119,8 +116,7 @@ static int g_paced;
 void psp_display_set_pacing(int on) { g_paced = on; }
 
 #if PSPRECOMP_REAL_THREADS
-/* The scheduler's clock: timespec_get is missing from MinGW's msvcrt. */
-static uint64_t now_us(void) { return host_deadline_us(); }
+static uint64_t now_us(void) { return psp_threadman_host_us(); }
 static void pace(void) {
     static uint64_t next;
     const uint64_t now = now_us();

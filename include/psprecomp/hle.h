@@ -184,6 +184,21 @@ void psp_request_exit(void);
  * and MPEG subsystems. See src/hle/utility.c. */
 void psp_utility_register(void);
 /* sceAtrac3plus: tracks, positions and loops, decoded as silence. */
+/* An ATRAC decoder, which psprecomp does not have: a frontend supplies one.
+ * open() gets the fmt chunk's codec tag (0x0270 ATRAC3, 0xFFFE ATRAC3plus),
+ * channel count, bytes per frame and the chunk's extra bytes (ATRAC3 needs
+ * them), and returns a decoder or NULL. decode() turns one frame into
+ * 1024 (ATRAC3) or 2048 (ATRAC3plus) interleaved s16 samples per channel and
+ * returns 0. reset() forgets the previous frame, before a jump. Without a
+ * codec, ATRAC tracks play as silence. */
+typedef struct {
+    void *(*open)(uint32_t codec, uint32_t channels, uint32_t block,
+                  const uint8_t *extra, uint32_t extra_len);
+    int   (*decode)(void *dec, const uint8_t *frame, uint32_t len, int16_t *out);
+    void  (*reset)(void *dec);
+    void  (*close)(void *dec);
+} psp_atrac_codec;
+void psp_atrac_set_codec(const psp_atrac_codec *codec);
 void psp_atrac_register(void);
 void psp_atrac_reset(void);
 void psp_utility_reset(void);
@@ -217,6 +232,7 @@ void psp_threadman_reset(void);
  * is the usual caller: one core means "let a frame pass" is "let the others
  * run". */
 void psp_threadman_yield(void);
+uint64_t psp_threadman_host_us(void);   /* host clock, microseconds */
 /* Park for `us` of virtual time, as sceKernelDelayThread does. For HLE calls
  * that block on hardware for a known time, such as blocking audio output. */
 void psp_threadman_delay(uint64_t us);

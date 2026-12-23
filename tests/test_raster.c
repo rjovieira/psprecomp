@@ -273,6 +273,50 @@ static void test_skinning(void) {
     }
 }
 
+/* Back-face culling. The transformed quad above, as a two-triangle strip,
+ * winds clockwise on screen: CULLFACE with CULL 1 keeps it, CULL 0 drops it,
+ * both halves together -- a strip's odd triangle winds the other way in
+ * vertex order, and must be judged as its neighbour. Through mode ignores
+ * culling. */
+static int cull_quad(int enable, int dir, int through) {
+    psp_ge_reset();
+    clear_fb();
+    g_pc = 0;
+    cmd(0x10, (VERTS >> 8) & 0xFF0000);
+    cmd(0x9C, FB & 0xFFFFFF);
+    cmd(0x9D, ((FB >> 8) & 0xFF0000) | 480);
+    cmd(0x01, VERTS & 0xFFFFFF);
+    cmd(0x1D, (uint32_t)enable);
+    cmd(0x9B, (uint32_t)dir);
+    if (through) {
+        cmd(0x12, VTYPE_2D);
+        vertex(0, 120, 68, 0xFFFFFFFFu); vertex(1, 360, 68, 0xFFFFFFFFu);
+        vertex(2, 120, 204, 0xFFFFFFFFu); vertex(3, 360, 204, 0xFFFFFFFFu);
+    } else {
+        cmd(0x12, (7u << 2) | (3u << 7));               /* 8888 colour, float xyz */
+        fcmd(0x42, 240.0f);  fcmd(0x43, -136.0f);
+        fcmd(0x45, 2048.0f); fcmd(0x46, 2048.0f);
+        cmd(0x4C, (2048 - 240) << 4);
+        cmd(0x4D, (2048 - 136) << 4);
+        const float q[4][2] = { { -0.5f, 0.5f }, { 0.5f, 0.5f }, { -0.5f, -0.5f }, { 0.5f, -0.5f } };
+        for (int i = 0; i < 4; i++) {
+            const uint32_t a = VERTS + (uint32_t)i * 16;
+            psp_write32(a, 0xFFFFFFFFu);
+            psp_write_f32(a + 4, q[i][0]); psp_write_f32(a + 8, q[i][1]); psp_write_f32(a + 12, 0);
+        }
+    }
+    cmd(0x04, (4u << 16) | 4);                          /* triangle strip */
+    end_list();
+    return (pixel(185, 75) != 0) + (pixel(355, 200) != 0);   /* one point in each half */
+}
+
+static void test_culling(void) {
+    CHECK(cull_quad(0, 0, 0) == 2, "no culling: the whole quad");
+    CHECK(cull_quad(1, 1, 0) == 2, "CULL 1 keeps a clockwise strip, both halves: %d", cull_quad(1, 1, 0));
+    CHECK(cull_quad(1, 0, 0) == 0, "CULL 0 drops it, both halves: %d", cull_quad(1, 0, 0));
+    CHECK(cull_quad(1, 0, 1) == 2, "through mode is never culled");
+}
+
 static void test_triangle_strip(void) {
     psp_ge_reset();
     clear_fb();
@@ -728,6 +772,7 @@ int main(void) {
     test_clipping();
     test_transformed_quad();
     test_skinning();
+    test_culling();
     test_triangle_strip();
     test_framebuffer_is_vram_relative();
     test_textured_sprite();

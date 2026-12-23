@@ -603,6 +603,16 @@ static void boot_record(void) {
  * "let the others run". */
 void psp_threadman_yield(void) { park_for(W_DELAY, TICK_US); }
 
+/* The host clock the scheduler waits by, in microseconds, for pacing outside
+ * this file. (timespec_get would do, but MinGW's msvcrt lacks it.) */
+uint64_t psp_threadman_host_us(void) {
+#if PSPRECOMP_REAL_THREADS
+    return host_deadline_us();
+#else
+    return host_now_us();
+#endif
+}
+
 void psp_threadman_frame_wait(void) {
     deliver_tick();
     park_for(W_DELAY, FRAME_US);
