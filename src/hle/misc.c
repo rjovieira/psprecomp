@@ -8,6 +8,9 @@
  */
 
 #include "psprecomp/hle.h"
+#if PSPRECOMP_REAL_THREADS
+#include "host_thread.h"
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -86,6 +89,7 @@ static void hle_ok(void) { psp_ret(SCE_KERNEL_ERROR_OK); }
 
 static int g_exit_requested;
 int psp_exit_requested(void) { return g_exit_requested; }
+void psp_request_exit(void) { g_exit_requested = 1; }
 
 static void hle_ExitGame(void) {
     /* A game calling this is finished. Recording it rather than terminating
@@ -248,10 +252,40 @@ static void hle_ChRelease(void) {
     psp_ret(SCE_KERNEL_ERROR_OK);
 }
 
-/* Nothing consumes the samples; the block count is what tells you audio is
- * flowing. */
-static void hle_Output(void) {
+/* The samples go to the host's sink, if it set one, as interleaved stereo at
+ * 44.1 kHz with the call's volume applied; the block count is what tells you
+ * audio is flowing either way. The plain forms are (ch, vol, buf), the panned
+ * ones (ch, lvol, rvol, buf) -- one handler for both read the panned buffer
+ * from the right volume. */
+static psp_audio_sink_fn g_audio_sink;
+void psp_audio_set_sink(psp_audio_sink_fn fn) { g_audio_sink = fn; }
+
+#define AUDIO_FORMAT_MONO 0x10u
+#define AUDIO_VOLUME_MAX  0x8000
+
+static void audio_out(uint32_t ch, uint32_t lvol, uint32_t rvol, uint32_t buf) {
     g_audio_blocks++;
+    if (!g_audio_sink || ch >= AUDIO_CHANNELS || !buf) return;
+    const uint32_t n = g_audio[ch].samples;
+    const int mono = (g_audio[ch].format & AUDIO_FORMAT_MONO) != 0;
+    static int16_t out[2 * 4096 * 2];
+    if (n == 0 || n > 4096 * 2) return;
+    for (uint32_t i = 0; i < n; i++) {
+        int32_t l, r;
+        if (mono) l = r = (int16_t)psp_read16(buf + i * 2);
+        else { l = (int16_t)psp_read16(buf + i * 4); r = (int16_t)psp_read16(buf + i * 4 + 2); }
+        out[i * 2]     = (int16_t)(l * (int32_t)(lvol & 0xFFFF) / AUDIO_VOLUME_MAX);
+        out[i * 2 + 1] = (int16_t)(r * (int32_t)(rvol & 0xFFFF) / AUDIO_VOLUME_MAX);
+    }
+    g_audio_sink((int)ch, out, n);
+}
+
+static void hle_Output(void) {
+    audio_out(psp_arg(0), psp_arg(1), psp_arg(1), psp_arg(2));
+    psp_ret(psp_arg(0) < AUDIO_CHANNELS ? g_audio[psp_arg(0)].samples : 0);
+}
+static void hle_OutputPanned(void) {
+    audio_out(psp_arg(0), psp_arg(1), psp_arg(2), psp_arg(3));
     psp_ret(psp_arg(0) < AUDIO_CHANNELS ? g_audio[psp_arg(0)].samples : 0);
 }
 
@@ -269,21 +303,14 @@ static void hle_Output(void) {
  * behind now catches up without waiting, as it would against a real queue.
  * Inline mode keeps the virtual-time wait. */
 #if PSPRECOMP_REAL_THREADS
-static uint64_t host_now_us(void) {
-    struct timespec ts;
-    timespec_get(&ts, TIME_UTC);
-    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
-}
+/* The scheduler's clock: timespec_get is missing from MinGW's msvcrt. */
+static uint64_t host_now_us(void) { return host_deadline_us(); }
 static uint64_t g_audio_due_us[AUDIO_CHANNELS];
 #endif
 
-static void hle_OutputBlocking(void) {
-    uint32_t ch = psp_arg(0);
+/* The wait shared by both blocking forms: see above. */
+static void audio_wait(uint32_t ch) {
     uint32_t samples = ch < AUDIO_CHANNELS ? g_audio[ch].samples : 0;
-    static int traced;
-    if (getenv("PSPRECOMP_TRACE_SAS") && traced++ < 4)
-        fprintf(stderr, "audio: OutputBlocking ch %u samples %u buf 0x%08X\n", ch, samples, psp_arg(2));
-    hle_Output();
     const uint64_t play_us = (uint64_t)samples * 1000000u / 44100u;
 #if PSPRECOMP_REAL_THREADS
     if (ch < AUDIO_CHANNELS) {
@@ -296,6 +323,17 @@ static void hle_OutputBlocking(void) {
     psp_threadman_delay(play_us);
 #endif
     psp_ret(samples);
+}
+
+static void hle_OutputBlocking(void) {
+    const uint32_t ch = psp_arg(0);
+    audio_out(ch, psp_arg(1), psp_arg(1), psp_arg(2));
+    audio_wait(ch);
+}
+static void hle_OutputPannedBlocking(void) {
+    const uint32_t ch = psp_arg(0);
+    audio_out(ch, psp_arg(1), psp_arg(2), psp_arg(3));
+    audio_wait(ch);
 }
 
 /* The sample count a channel outputs per call. It is set at reserve time and
@@ -334,16 +372,57 @@ void psp_misc_reset(void) {
 
 void psp_misc_init(void) { psp_misc_reset(); }
 
+/* ---- UMD ------------------------------------------------------------------
+ * The disc is always in and always ready: it is a directory on the host. */
+#define UMD_PRESENT 0x02u
+#define UMD_INITED  0x10u
+#define UMD_READY   0x20u
+static void hle_UmdCheckMedium(void)  { psp_ret(1); }
+static void hle_UmdGetDriveStat(void) { psp_ret(UMD_PRESENT | UMD_INITED | UMD_READY); }
+
+/* ---- system settings ------------------------------------------------------
+ * (id, int *value). The console's settings as a fresh European unit has them;
+ * an unknown id fails rather than leaving *value unwritten under a success. */
+#define SYSPARAM_FAIL 0x80110103u
+static void hle_GetSystemParamInt(void) {
+    static const uint32_t val[] = {
+        [2] = 0,   /* ad hoc channel: automatic */
+        [3] = 0,   /* WLAN power save: off */
+        [4] = 1,   /* date format: DD/MM/YYYY */
+        [5] = 0,   /* time format: 24 hour */
+        [6] = 0,   /* time zone: UTC, in minutes */
+        [7] = 0,   /* daylight saving: off */
+        [8] = 1,   /* language: English */
+        [9] = 1,   /* confirm button: Cross, as outside Japan */
+    };
+    const uint32_t id = psp_arg(0), out = psp_arg(1);
+    if (id < 2 || id >= sizeof val / sizeof val[0] || !out) { psp_ret(SYSPARAM_FAIL); return; }
+    psp_write32(out, val[id]);
+    psp_ret(SCE_KERNEL_ERROR_OK);
+}
+/* (id, char *buf, int len): only id 1, the nickname, is a string. */
+static void hle_GetSystemParamString(void) {
+    static const char nick[] = "PLAYER";
+    const uint32_t out = psp_arg(1), len = psp_arg(2);
+    if (psp_arg(0) != 1 || !out || len < sizeof nick) { psp_ret(SYSPARAM_FAIL); return; }
+    psp_mem_write_block(out, nick, sizeof nick);
+    psp_ret(SCE_KERNEL_ERROR_OK);
+}
+
 void psp_misc_register(void) {
     psp_hle_register(0x092968F4, "Kernel_Library", "sceKernelCpuSuspendIntr", hle_CpuSuspendIntr);
     psp_hle_register(0x5F10D406, "Kernel_Library", "sceKernelCpuResumeIntr",  hle_CpuResumeIntr);
 
     psp_hle_register(0x79D1C3FA, "UtilsForUser", "sceKernelDcacheWritebackAll",           hle_CacheOp);
     psp_hle_register(0xB435DEC5, "UtilsForUser", "sceKernelDcacheWritebackInvalidateAll", hle_CacheOp);
+    psp_hle_register(0x3EE30821, "UtilsForUser", "sceKernelDcacheWritebackRange",           hle_CacheOp);
+    psp_hle_register(0x34B9FA9E, "UtilsForUser", "sceKernelDcacheWritebackInvalidateRange", hle_CacheOp);
+    psp_hle_register(0xBFA98062, "UtilsForUser", "sceKernelDcacheInvalidateRange",          hle_CacheOp);
     psp_hle_register(0x27CC57F0, "UtilsForUser", "sceKernelLibcTime",         hle_LibcTime);
     psp_hle_register(0x91E4F6A7, "UtilsForUser", "sceKernelLibcClock",        hle_LibcClock);
     psp_hle_register(0x71EC4271, "UtilsForUser", "sceKernelLibcGettimeofday", hle_LibcGettimeofday);
     psp_hle_register(0x37FB5C42, "UtilsForUser", "sceKernelGetGPI",           hle_GetGPI);
+    psp_hle_register(0x6AD345D7, "UtilsForUser", "sceKernelSetGPO",           hle_ok);   /* debug LEDs */
 
     psp_hle_register(0x172D316E, "StdioForUser", "sceKernelStdin",  hle_Stdin);
     psp_hle_register(0xA6BAB2E9, "StdioForUser", "sceKernelStdout", hle_Stdout);
@@ -352,6 +431,25 @@ void psp_misc_register(void) {
     psp_hle_register(0xEADB1BD7, "sceSuspendForUser", "sceKernelPowerLock",   hle_ok);
     psp_hle_register(0x3AEE7261, "sceSuspendForUser", "sceKernelPowerUnlock", hle_ok);
     psp_hle_register(0x090CCB3F, "sceSuspendForUser", "sceKernelPowerTick",   hle_ok);
+
+    psp_hle_register(0xC6183D47, "sceUmdUser", "sceUmdActivate",               hle_ok);
+    psp_hle_register(0x46EBB729, "sceUmdUser", "sceUmdCheckMedium",            hle_UmdCheckMedium);
+    psp_hle_register(0x6B4A146C, "sceUmdUser", "sceUmdGetDriveStat",           hle_UmdGetDriveStat);
+    psp_hle_register(0x8EF08FCE, "sceUmdUser", "sceUmdWaitDriveStat",          hle_ok);
+    psp_hle_register(0x56202973, "sceUmdUser", "sceUmdWaitDriveStatWithTimer", hle_ok);
+    psp_hle_register(0x4A9E5E29, "sceUmdUser", "sceUmdWaitDriveStatCB",        hle_ok);
+    psp_hle_register(0x6AF9B50A, "sceUmdUser", "sceUmdCancelWaitDriveStat",    hle_ok);
+    /* The disc never changes, so a UMD callback is never fired. */
+    psp_hle_register(0xAEE7404D, "sceUmdUser", "sceUmdRegisterUMDCallBack",    hle_ok);
+    psp_hle_register(0xBD2BDE07, "sceUmdUser", "sceUmdUnRegisterUMDCallBack",  hle_ok);
+
+    psp_hle_register(0xA5DA2406, "sceUtility", "sceUtilityGetSystemParamInt",    hle_GetSystemParamInt);
+    psp_hle_register(0x34B78343, "sceUtility", "sceUtilityGetSystemParamString", hle_GetSystemParamString);
+    /* The codecs it loads are HLE'd in place, so there is nothing to load. */
+    psp_hle_register(0xC629AF26, "sceUtility", "sceUtilityLoadAvModule",         hle_ok);
+
+    /* 0: the WLAN switch is off, so a game takes its no-network path. */
+    psp_hle_register(0xD7763699, "sceWlanDrv", "sceWlanGetSwitchState", hle_GetGPI);
 
     psp_hle_register(0x05572A5F, "LoadExecForUser", "sceKernelExitGame",             hle_ExitGame);
     psp_hle_register(0x4AC57943, "LoadExecForUser", "sceKernelRegisterExitCallback", hle_RegisterExitCallback);
@@ -377,8 +475,9 @@ void psp_misc_register(void) {
     psp_hle_register(0x5EC81C55, "sceAudio", "sceAudioChReserve",            hle_ChReserve);
     psp_hle_register(0x6FC46853, "sceAudio", "sceAudioChRelease",            hle_ChRelease);
     psp_hle_register(0x136CAF51, "sceAudio", "sceAudioOutputBlocking",       hle_OutputBlocking);
-    psp_hle_register(0x13F592BC, "sceAudio", "sceAudioOutputPannedBlocking", hle_OutputBlocking);
-    psp_hle_register(0xE2D56B2D, "sceAudio", "sceAudioOutputPanned",         hle_Output);
+    psp_hle_register(0x13F592BC, "sceAudio", "sceAudioOutputPannedBlocking", hle_OutputPannedBlocking);
+    psp_hle_register(0x8C1009B2, "sceAudio", "sceAudioOutput",               hle_Output);
+    psp_hle_register(0xE2D56B2D, "sceAudio", "sceAudioOutputPanned",         hle_OutputPanned);
     psp_hle_register(0xB011922F, "sceAudio", "sceAudioGetChannelRestLength", hle_GetChannelRestLength);
     psp_hle_register(0xCB2E439E, "sceAudio", "sceAudioSetChannelDataLen",    hle_SetChannelDataLen);
     psp_hle_register(0x95FD0C2D, "sceAudio", "sceAudioChangeChannelConfig",  hle_ok);

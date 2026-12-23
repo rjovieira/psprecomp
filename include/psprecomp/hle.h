@@ -143,6 +143,9 @@ int      psp_display_capture(const char *path);
  * set a framebuffer. */
 int      psp_display_read(uint32_t *out);
 uint64_t psp_display_vblanks(void);
+/* Hold each vblank wait to real time (59.94 Hz). Off by default; needs
+ * PSPRECOMP_REAL_THREADS, and does nothing without it. */
+void psp_display_set_pacing(int on);
 uint32_t psp_display_framebuffer(void);
 
 void psp_ge_init(void);
@@ -163,18 +166,38 @@ void psp_io_init(void);
 void psp_io_register(void);
 void psp_io_reset(void);
 void psp_io_set_root(const char *root);
+/* The host path a PSP path ("ms0:/PSP/...", "disc0:/...") maps to. */
+void psp_io_host_path(const char *guest, char *out, size_t cap);
 uint64_t psp_io_bytes_read(void);
+
+/* sceDeflt: sceZlibDecompress. Stateless, so registration is all there is. */
+void psp_deflt_register(void);
 
 void psp_misc_init(void);
 void psp_misc_register(void);
 void psp_misc_reset(void);
 int  psp_exit_requested(void);
+/* Ask the host to end the run, as sceKernelExitGame does. */
+void psp_request_exit(void);
+
+/* sceUtility save data and dialogs, module loading, and the absent wireless
+ * and MPEG subsystems. See src/hle/utility.c. */
+void psp_utility_register(void);
+/* sceAtrac3plus: tracks, positions and loops, decoded as silence. */
+void psp_atrac_register(void);
+void psp_atrac_reset(void);
+void psp_utility_reset(void);
 /* Submit one controller sample, even when the buttons have not changed.
  * The window calls this once per input poll. Samples accumulate until ReadLatch;
  * PeekLatch observes them without consuming. No hardware sampling timer is
  * emulated; an empty ReadLatch waits a frame then samples the current input. */
 void psp_ctrl_set(uint32_t buttons, uint8_t ax, uint8_t ay);
 uint64_t psp_audio_blocks(void);
+/* Where sceAudio output goes: `frames` interleaved stereo s16 frames at
+ * 44.1 kHz, volume applied, per hardware channel (0-7). Called on the guest
+ * thread that output them; NULL (the default) discards. */
+typedef void (*psp_audio_sink_fn)(int channel, const int16_t *stereo, uint32_t frames);
+void psp_audio_set_sink(psp_audio_sink_fn fn);
 
 void psp_threadman_init(void);
 void psp_threadman_register(void);
@@ -228,6 +251,9 @@ void     psp_threadman_dump(FILE *out);
 /* Whether an id names a callback the guest has actually created. A subsystem
  * that records a callback id (scePower's slots) has to ask first. */
 int psp_callback_valid(uint32_t uid);
+/* Queue a notification, as sceKernelNotifyCallback does, for a subsystem that
+ * signals the guest (the Memory Stick's insert callback). -1 if no such id. */
+int psp_callback_notify(uint32_t uid, uint32_t arg);
 
 /* What delivery did, for a host's report: callbacks that ran, notifications
  * dropped because the target is not a recompiled function, and passes that hit

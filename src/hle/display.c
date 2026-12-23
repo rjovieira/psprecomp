@@ -11,7 +11,12 @@
  */
 
 #include "psprecomp/hle.h"
+#if PSPRECOMP_REAL_THREADS
+#include "host_thread.h"
+#endif
 #include "psprecomp/render.h"
+
+#include <time.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -106,7 +111,29 @@ static void hle_SetFrameBuf(void) {
  * the most useful single number to have during bring-up, because it tells you
  * whether the game is looping or stuck -- and the yield is what lets the
  * threads that feed that loop run. */
+/* Off by default, so a test or a headless run goes as fast as it can. A host
+ * that shows the game turns it on, and each vblank then lasts a real 1/59.94 s
+ * -- spent yielding, so the other guest threads run in it. A host that falls
+ * more than a few frames behind resynchronises instead of racing to catch up. */
+static int g_paced;
+void psp_display_set_pacing(int on) { g_paced = on; }
+
+#if PSPRECOMP_REAL_THREADS
+/* The scheduler's clock: timespec_get is missing from MinGW's msvcrt. */
+static uint64_t now_us(void) { return host_deadline_us(); }
+static void pace(void) {
+    static uint64_t next;
+    const uint64_t now = now_us();
+    if (!next || now > next + 4 * 16683u) next = now;
+    next += 16683u;
+    while (now_us() < next) psp_threadman_yield();
+}
+#else
+static void pace(void) {}
+#endif
+
 static void hle_WaitVblank(void) {
+    if (g_paced) pace();
     g_vblank_count++;
     /* A frame boundary is the guest asking for time to pass, so it is the third
      * point where an interrupt is delivered (src/hle/intrman.c) -- and, on one
@@ -115,9 +142,34 @@ static void hle_WaitVblank(void) {
     psp_ret(SCE_KERNEL_ERROR_OK);
 }
 
+/* (topaddr*, bufferwidth*, pixelformat*, sync): what SetFrameBuf was given. */
+static void hle_GetFrameBuf(void) {
+    if (psp_arg(0)) psp_write32(psp_arg(0), g_fb_addr);
+    if (psp_arg(1)) psp_write32(psp_arg(1), g_fb_width);
+    if (psp_arg(2)) psp_write32(psp_arg(2), g_fb_format);
+    psp_ret(SCE_KERNEL_ERROR_OK);
+}
+
+/* The scanout clock, derived from the frame counter: 286 lines a frame (272
+ * visible plus blanking). Nothing scans out, so mid-frame is always line 0. */
+#define LINES_PER_FRAME 286u
+static void hle_GetVcount(void)            { psp_ret((uint32_t)g_vblank_count); }
+static void hle_GetCurrentHcount(void)     { psp_ret(0); }
+static void hle_GetAccumulatedHcount(void) { psp_ret((uint32_t)(g_vblank_count * LINES_PER_FRAME)); }
+static void hle_SetHoldMode(void)          { psp_ret(SCE_KERNEL_ERROR_OK); }
+/* Returns a float, so in $f0 rather than $v0. */
+static void hle_GetFramePerSec(void)       { psp_cpu.f[0] = 59.9400599f; }
+
 void psp_display_register(void) {
     psp_hle_register(0x0E20F177, "sceDisplay", "sceDisplaySetMode",           hle_SetMode);
     psp_hle_register(0x289D82FE, "sceDisplay", "sceDisplaySetFrameBuf",       hle_SetFrameBuf);
     psp_hle_register(0x36CDFADE, "sceDisplay", "sceDisplayWaitVblank",        hle_WaitVblank);
     psp_hle_register(0x46F186C3, "sceDisplay", "sceDisplayWaitVblankStartCB", hle_WaitVblank);
+    psp_hle_register(0x984C27E7, "sceDisplay", "sceDisplayWaitVblankStart",   hle_WaitVblank);
+    psp_hle_register(0xEEDA2E54, "sceDisplay", "sceDisplayGetFrameBuf",       hle_GetFrameBuf);
+    psp_hle_register(0x9C6EAAD7, "sceDisplay", "sceDisplayGetVcount",         hle_GetVcount);
+    psp_hle_register(0x773DD3A3, "sceDisplay", "sceDisplayGetCurrentHcount",  hle_GetCurrentHcount);
+    psp_hle_register(0x210EAB3A, "sceDisplay", "sceDisplayGetAccumulatedHcount", hle_GetAccumulatedHcount);
+    psp_hle_register(0x7ED59BC4, "sceDisplay", "sceDisplaySetHoldMode",       hle_SetHoldMode);
+    psp_hle_register(0xDBA6C4C4, "sceDisplay", "sceDisplayGetFramePerSec",    hle_GetFramePerSec);
 }

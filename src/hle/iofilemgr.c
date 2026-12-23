@@ -76,7 +76,7 @@ uint64_t psp_io_bytes_read(void) { return g_bytes_read; }
 /* Rewrite a PSP path into a host path. The device prefix becomes a
  * subdirectory so a disc image and a memory-stick image can coexist under one
  * root without colliding. */
-static void map_path(const char *guest, char *out, size_t cap) {
+void psp_io_host_path(const char *guest, char *out, size_t cap) {
     const char *p = guest;
     const char *sub = "disc";
 
@@ -109,7 +109,7 @@ static void hle_Open(void) {
         psp_ret(0x80010002u);  /* ENOENT */
         return;
     }
-    map_path(guest, host, sizeof host);
+    psp_io_host_path(guest, host, sizeof host);
 
     const char *mode = "rb";
     if (flags & PSP_O_TRUNC)                  mode = (flags & PSP_O_RDWR) == PSP_O_RDWR ? "w+b" : "wb";
@@ -178,7 +178,7 @@ static void hle_Getstat(void) {
         if (!guest[n]) break;
     }
     if (!n || n == sizeof guest) { psp_ret(0x80010016u); return; }
-    map_path(guest, host, sizeof host);
+    psp_io_host_path(guest, host, sizeof host);
 #ifdef _WIN32
     struct _stat64 st;
     int rc = _stat64(host, &st);
@@ -298,8 +298,8 @@ static void hle_Rename(void) {
     char a[512], b[512], ha[1024], hb[1024];
     psp_str(psp_arg(0), a, sizeof a);
     psp_str(psp_arg(1), b, sizeof b);
-    map_path(a, ha, sizeof ha);
-    map_path(b, hb, sizeof hb);
+    psp_io_host_path(a, ha, sizeof ha);
+    psp_io_host_path(b, hb, sizeof hb);
     psp_ret(rename(ha, hb) == 0 ? 0 : 0x80010002);
 }
 
@@ -308,7 +308,7 @@ static void hle_Rename(void) {
 static void hle_Dopen(void) {
     char guest[512], host[1024];
     psp_str(psp_arg(0), guest, sizeof guest);
-    map_path(guest, host, sizeof host);
+    psp_io_host_path(guest, host, sizeof host);
 
     for (int i = 0; i < MAX_DIRS; i++) {
         if (g_dir[i].used) continue;
@@ -378,7 +378,46 @@ static void hle_Dclose(void) {
     psp_ret(0);
 }
 
+/* (dev, cmd, indata, inlen, outdata, outlen). The Memory Stick is a host
+ * directory that is always inserted and never full; any other command is
+ * named and fails rather than succeed over an unwritten output buffer. */
+#define MS_CB_INSERTED 1u
+static void hle_Devctl(void) {
+    char dev[32];
+    psp_str(psp_arg(0), dev, sizeof dev);
+    const uint32_t cmd = psp_arg(1), in = psp_arg(2), out = psp_arg(4), outlen = psp_arg(5);
+    const int ms = !strcmp(dev, "fatms0:") || !strcmp(dev, "ms0:") || !strcmp(dev, "mscmhc0:");
+    if (ms) switch (cmd) {
+    case 0x02415821:                    /* register the insert/eject callback */
+        if (in) psp_callback_notify(psp_read32(in), MS_CB_INSERTED);
+        psp_ret(0); return;
+    case 0x02415822:                    /* unregister it */
+        psp_ret(0); return;
+    case 0x02425818:                    /* capacity: *in points at five words */
+        if (in && psp_read32(in)) {
+            const uint32_t p = psp_read32(in);
+            psp_write32(p + 0, 0x00100000);   /* clusters: 4 GB of 4 KB ... */
+            psp_write32(p + 4, 0x000F0000);   /* ... nearly all of it free */
+            psp_write32(p + 8, 0x000F0000);
+            psp_write32(p + 12, 0x200);       /* sector size */
+            psp_write32(p + 16, 8);           /* sectors per cluster */
+        }
+        psp_ret(0); return;
+    case 0x02425823:                    /* inserted? */
+    case 0x02025806:
+        if (out && outlen >= 4) psp_write32(out, 1);
+        psp_ret(0); return;
+    case 0x02425824:                    /* write-protected? */
+        if (out && outlen >= 4) psp_write32(out, 0);
+        psp_ret(0); return;
+    }
+    fprintf(stderr, "sceIoDevctl(%s, 0x%08X, in %u, out %u): not modelled\n",
+            dev, cmd, psp_arg(3), outlen);
+    psp_ret(SCE_KERNEL_ERROR_ERROR);
+}
+
 void psp_io_register(void) {
+    psp_hle_register(0x54F5FB11, "IoFileMgrForUser", "sceIoDevctl", hle_Devctl);
     psp_hle_register(0xACE946E8, "IoFileMgrForUser", "sceIoGetstat", hle_Getstat);
     psp_hle_register(0x109F50BC, "IoFileMgrForUser", "sceIoOpen",   hle_Open);
     psp_hle_register(0x810C4BC3, "IoFileMgrForUser", "sceIoClose",  hle_Close);

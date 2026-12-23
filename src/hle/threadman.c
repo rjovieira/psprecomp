@@ -778,6 +778,18 @@ static uint32_t wait_loop(int (*ready)(void *), void *ctx, uint64_t timeout_us,
     }
 }
 
+/* The thread pointer. The kernel keeps a zeroed block at the top of every
+ * thread's stack and starts the thread with $k0 pointing at it; libc keeps its
+ * per-thread reent at $k0+4 -- Bomberman's user_main stores it there itself,
+ * and wrote to address 4 while $k0 was left at 0. The stack starts below it. */
+#define THREAD_BLOCK 0x100u
+static uint32_t thread_k0(const psp_thread *t) {
+    const uint32_t k0 = (t->stack_base + t->stack_size - THREAD_BLOCK) & ~15u;
+    static const uint8_t zero[THREAD_BLOCK];
+    psp_mem_write_block(k0, zero, THREAD_BLOCK);
+    return k0;
+}
+
 #if PSPRECOMP_REAL_THREADS
 static void *guest_thread_main(void *arg) {
     psp_thread *t = (psp_thread *)arg;
@@ -795,7 +807,8 @@ static void *guest_thread_main(void *arg) {
     psp_cpu.r[PSP_REG_A1] = t->argp;
     /* Stack pointer starts at the top of the allocation, 16-byte aligned, with
      * a little headroom so a callee storing below $sp cannot run off the end. */
-    psp_cpu.r[PSP_REG_SP] = (t->stack_base + t->stack_size - 64) & ~15u;
+    psp_cpu.r[PSP_REG_K0] = thread_k0(t);
+    psp_cpu.r[PSP_REG_SP] = psp_cpu.r[PSP_REG_K0] - 64;
     psp_cpu.r[PSP_REG_RA] = 0;
 
     t->state = TH_RUNNING;
@@ -923,7 +936,8 @@ static void hle_StartThread(void) {
     g_current = g_tls_me = t;
     psp_cpu.r[PSP_REG_A0] = psp_arg(1);
     psp_cpu.r[PSP_REG_A1] = psp_arg(2);
-    psp_cpu.r[PSP_REG_SP] = (t->stack_base + t->stack_size - 64) & ~15u;
+    psp_cpu.r[PSP_REG_K0] = thread_k0(t);
+    psp_cpu.r[PSP_REG_SP] = psp_cpu.r[PSP_REG_K0] - 64;
     psp_cpu.r[PSP_REG_RA] = 0;
     t->state = TH_RUNNING;
     t->exited = t->terminated = t->delete_after = 0;
@@ -1151,6 +1165,30 @@ static void hle_GetThreadStackFreeSize(void) {
      * overflowing", and claiming plenty of room is the safe direction. */
     psp_thread *t = find_thread(psp_arg(0));
     psp_ret(t ? t->stack_size : (g_current ? g_current->stack_size : 0));
+}
+
+static void hle_ReferThreadStatus(void) {
+    /* (thid, SceKernelThreadInfo *info), thid 0 being the caller. Unimplemented,
+     * this returned success over an unfilled struct; Bomberman then took its
+     * stack bounds from that garbage and painted 0x55 across .bss. The fields
+     * are pspsdk's layout; only those inside the caller's `size` are written. */
+    psp_thread *t = psp_arg(0) ? find_thread(psp_arg(0)) : g_current;
+    const uint32_t info = psp_arg(1);
+    if (!t) { psp_ret(SCE_KERNEL_ERROR_ILLEGAL_THID); return; }
+    if (!info) { psp_ret(SCE_KERNEL_ERROR_ILLEGAL_ADDR); return; }
+    static const uint32_t status[] = { 16, 2, 1, 8 };   /* dormant ready running suspend */
+    const uint32_t size = psp_read32(info);
+    char name[32] = {0};
+    memcpy(name, t->name, sizeof name - 1);
+    const struct { uint32_t off, val; } w[] = {
+        { 36, t->attr }, { 40, status[t->state] }, { 44, t->entry },
+        { 48, t->stack_base }, { 52, t->stack_size }, { 56, t->gp },
+        { 60, t->priority }, { 64, t->priority }, { 80, t->exit_status },
+    };
+    if (size >= 36) psp_mem_write_block(info + 4, name, sizeof name);
+    for (size_t i = 0; i < sizeof w / sizeof w[0]; i++)
+        if (w[i].off + 4 <= size) psp_write32(info + w[i].off, w[i].val);
+    psp_ret(SCE_KERNEL_ERROR_OK);
 }
 
 /* ---- the clock ----------------------------------------------------------- */
@@ -1615,14 +1653,20 @@ static void hle_DeleteCallback(void) {
     psp_ret(SCE_KERNEL_ERROR_OK);
 }
 
-static void hle_NotifyCallback(void) {
-    /* (cbid, arg2). Queues work on the callback's own thread; it does not run
-     * here, because "here" may be another thread entirely. */
-    psp_callback *c = find_callback(psp_arg(0));
-    if (!c) { psp_ret(SCE_KERNEL_ERROR_UNKNOWN_UID); return; }
-    c->notify_arg = psp_arg(1);
+int psp_callback_notify(uint32_t uid, uint32_t arg) {
+    /* Queues work on the callback's own thread; it does not run here, because
+     * "here" may be another thread entirely. */
+    psp_callback *c = find_callback(uid);
+    if (!c) return -1;
+    c->notify_arg = arg;
     if (c->notify_count < 0x7FFFFFFF) c->notify_count++;
-    psp_ret(SCE_KERNEL_ERROR_OK);
+    return 0;
+}
+
+static void hle_NotifyCallback(void) {
+    /* (cbid, arg2) */
+    psp_ret(psp_callback_notify(psp_arg(0), psp_arg(1)) == 0 ? SCE_KERNEL_ERROR_OK
+                                                               : SCE_KERNEL_ERROR_UNKNOWN_UID);
 }
 
 static void hle_CheckCallback(void) {
@@ -1663,6 +1707,7 @@ void psp_threadman_register(void) {
     psp_hle_register(0x94AA61EE, "ThreadManForUser", "sceKernelGetThreadCurrentPriority",hle_GetThreadCurrentPriority);
     psp_hle_register(0xEA748E31, "ThreadManForUser", "sceKernelChangeCurrentThreadAttr", hle_ChangeCurrentThreadAttr);
     psp_hle_register(0x52089CA1, "ThreadManForUser", "sceKernelGetThreadStackFreeSize",  hle_GetThreadStackFreeSize);
+    psp_hle_register(0x17C1684E, "ThreadManForUser", "sceKernelReferThreadStatus",       hle_ReferThreadStatus);
 
     psp_hle_register(0xDB738F35, "ThreadManForUser", "sceKernelGetSystemTime",           hle_GetSystemTime);
     psp_hle_register(0x82BC5777, "ThreadManForUser", "sceKernelGetSystemTimeWide",       hle_GetSystemTimeWide);
@@ -1671,6 +1716,8 @@ void psp_threadman_register(void) {
     psp_hle_register(0x28B6489C, "ThreadManForUser", "sceKernelDeleteSema",              hle_DeleteSema);
     psp_hle_register(0x3F53E640, "ThreadManForUser", "sceKernelSignalSema",              hle_SignalSema);
     psp_hle_register(0x4E3A1105, "ThreadManForUser", "sceKernelWaitSema",                hle_WaitSema);
+    /* Callbacks are delivered at every wait already; the CB form is the same. */
+    psp_hle_register(0x6D212BAC, "ThreadManForUser", "sceKernelWaitSemaCB",              hle_WaitSema);
     psp_hle_register(0x58B1F937, "ThreadManForUser", "sceKernelPollSema",                hle_PollSema);
     psp_hle_register(0x8FFDF9A2, "ThreadManForUser", "sceKernelCancelSema",              hle_CancelSema);
 

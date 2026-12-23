@@ -528,6 +528,19 @@ static void test_ge_display_list(void) {
           "all 100 lists ran: %llu commands", (unsigned long long)(psp_ge_command_count() - lists_before));
     CHECK(call(psp_nid("sceGeListUpdateStallAddr"), qid, LIST, 0, 0) == 0,
           "moving the stall of a finished list is not an error");
+    /* The stall stops the GE even when it names the list's address through
+     * another cache mirror: list at 0x08.., stall at 0x48.. after two NOPs.
+     * The word at the stall is not yet a command; the GE must not run it. */
+    psp_write32(LIST, 0);
+    psp_write32(LIST + 4, 0);
+    psp_write32(LIST + 8, (0x0Fu << 24));            /* FINISH, "not yet written" */
+    uint64_t c0 = psp_ge_command_count();
+    uint32_t sid = call(psp_nid("sceGeListEnQueue"), LIST, (LIST + 8) | 0x40000000u, 0, 0);
+    CHECK(psp_ge_command_count() - c0 == 2,
+          "a mirrored stall stops the GE after 2 commands, ran %llu",
+          (unsigned long long)(psp_ge_command_count() - c0));
+    CHECK(call(psp_nid("sceGeListUpdateStallAddr"), sid, 0, 0, 0) == 0, "releasing the stall");
+    CHECK(psp_ge_command_count() - c0 == 3, "then it runs on to the FINISH");
     CHECK(call(psp_nid("sceGeEdramGetAddr"), 0, 0, 0, 0) == PSP_VRAM_BASE,
           "eDRAM is the VRAM window");
     CHECK(call(psp_nid("sceGeEdramGetSize"), 0, 0, 0, 0) == PSP_VRAM_SIZE,

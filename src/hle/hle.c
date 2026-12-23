@@ -134,7 +134,16 @@ void psp_hle_call(uint32_t nid) {
     for (int i = 0; i < g_count; i++) {
         if (g_entry[i].nid == nid) {
             g_calls[i]++;
+            /* PSPRECOMP_TRACE_HLE=1: every call, its first four arguments and
+             * its result -- diff two hosts' logs to find where they part. */
+            static int trace = -1;
+            if (trace < 0) trace = getenv("PSPRECOMP_TRACE_HLE") != NULL;
+            const uint32_t a0 = psp_cpu.r[PSP_REG_A0], a1 = psp_cpu.r[PSP_REG_A1],
+                           a2 = psp_cpu.r[PSP_REG_A2], a3 = psp_cpu.r[PSP_REG_A3];
             g_fn[i]();
+            if (trace)
+                fprintf(stderr, "hle: %s(%08X, %08X, %08X, %08X) = %08X\n", g_entry[i].name,
+                        a0, a1, a2, a3, psp_cpu.r[PSP_REG_V0]);
             if (psp_cpu.r[PSP_REG_V0] == 0) note_zero(nid, g_entry[i].name);
             return;
         }
@@ -237,6 +246,9 @@ void psp_hle_init(void) {
     psp_io_register();
     psp_misc_init();
     psp_misc_register();
+    psp_deflt_register();
+    psp_utility_register();
+    psp_atrac_register();
     psp_power_init();
     psp_power_register();
 }

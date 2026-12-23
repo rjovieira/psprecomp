@@ -41,6 +41,9 @@
 #define GE_PRIM         0x04
 #define GE_BEZIER       0x05
 #define GE_SPLINE       0x06
+/* The GE sees 28-bit physical addresses; the CPU's mirror bits are above. */
+#define GE_PHYS         0x0FFFFFFFu
+
 #define GE_JUMP         0x08
 #define GE_BJUMP        0x09
 #define GE_CALL         0x0A
@@ -71,6 +74,8 @@
 #define GE_ZBW          0x9F
 #define GE_ZTST         0xDE
 #define GE_ZMSK         0xE7
+#define GE_BOFS         0x2A   /* bone matrix index, 0..95 */
+#define GE_BONE         0x2B
 #define GE_WMS          0x3A
 #define GE_WORLD        0x3B
 #define GE_VMS          0x3C
@@ -164,7 +169,8 @@ static uint32_t g_zbp, g_zbw;
  * drawing space, and the offset moves the screen's top-left within it. */
 static struct {
     float world[12], view[12], proj[16];
-    int   wi, vi, pi;
+    float bone[8][12];                  /* skinning: eight 4x3, laid out as world */
+    int   wi, vi, pi, bi;
     float xscale, yscale, xpos, ypos;
     float offx, offy;                   /* pixels */
     float uscale, vscale, uoff, voff;
@@ -184,6 +190,7 @@ static void xf_reset(void) {
     g_xf.world[0] = g_xf.world[4] = g_xf.world[8] = 1;
     g_xf.view[0] = g_xf.view[4] = g_xf.view[8] = 1;
     g_xf.proj[0] = g_xf.proj[5] = g_xf.proj[10] = g_xf.proj[15] = 1;
+    for (int b = 0; b < 8; b++) g_xf.bone[b][0] = g_xf.bone[b][4] = g_xf.bone[b][8] = 1;
     g_xf.uscale = g_xf.vscale = 1;
 }
 
@@ -380,7 +387,7 @@ void psp_ge_dump_stats(FILE *out) {
         fprintf(out, "    %llu texels in an undecoded format (DXT), drawn magenta\n",
                 (unsigned long long)psp_render_unsupported_texels());
     if (g_unsupported)
-        fprintf(out, "    %llu vertices in an unsupported format (skinned, or no position)\n",
+        fprintf(out, "    %llu vertices in an unsupported format (no position)\n",
                 (unsigned long long)g_unsupported);
 }
 
@@ -396,8 +403,8 @@ uint64_t psp_ge_vertex_count(void)  { return g_ge.vertices; }
  *    where positions go through world, view and projection and the viewport,
  *    and texture coordinates are normalised and scaled by UV scale/offset.
  *    Transformed vertices are lit (four lights, per vertex) and get a depth.
- *    Skinning, morphing, the texture matrix and near-plane clipping are not
- *    done.
+ *    Skinned vertices (up to eight bone matrices) are blended. Morphing,
+ *    the texture matrix and near-plane clipping are not done.
  *  - Position, normal and texture coordinates as 8- or 16-bit or float;
  *    colour as 8888, the 16-bit formats, or none; 8- or 16-bit indices.
  *  - Textures, CLUTs, the texture function, alpha test, depth test, blending,
@@ -416,6 +423,7 @@ uint64_t psp_ge_vertex_count(void)  { return g_ge.vertices; }
 #define VT_WEIGHT(v)  (((v) >> 9) & 3)
 #define VT_INDEX(v)   (((v) >> 11) & 3)
 #define VT_THROUGH(v) (((v) >> 23) & 1)
+#define VT_WCOUNT(v)  ((((v) >> 14) & 7) + 1)
 
 
 uint64_t psp_ge_pixels(void) { return psp_render_pixels(); }
@@ -424,7 +432,7 @@ uint64_t psp_ge_pixels(void) { return psp_render_pixels(); }
  * a fixed order (weights, texture, colour, normal, position) and each is
  * aligned to its own size, which is what makes the stride awkward enough to be
  * worth computing rather than assuming. */
-static int vertex_layout(uint32_t vtype, int *tex_off, int *col_off, int *nrm_off, int *pos_off) {
+static int vertex_layout(uint32_t vtype, int *wgt_off, int *tex_off, int *col_off, int *nrm_off, int *pos_off) {
     static const int tex_sz[4]   = { 0, 1, 2, 4 };
     static const int col_sz[8]   = { 0, 0, 0, 0, 2, 2, 2, 4 };
     static const int norm_sz[4]  = { 0, 1, 2, 4 };
@@ -436,7 +444,10 @@ static int vertex_layout(uint32_t vtype, int *tex_off, int *col_off, int *nrm_of
     int n = norm_sz[VT_NORMAL(vtype)] * 3;
     int p = pos_sz[VT_POS(vtype)] * 3;
 
-    if (VT_WEIGHT(vtype)) return 0;          /* skinning: not handled */
+    /* Weights come first: VT_WCOUNT of them, each of the weight format. */
+    const int ws = pos_sz[VT_WEIGHT(vtype)];
+    *wgt_off = -1;
+    if (ws) { *wgt_off = 0; off = ws * (int)VT_WCOUNT(vtype); align = ws; }
 
     int ts = tex_sz[VT_TEX(vtype)];
     if (ts) { off = (off + ts - 1) & ~(ts - 1); *tex_off = off; off += t; if (ts > align) align = ts; }
@@ -468,7 +479,30 @@ static void read3(uint32_t a, int fmt, int raw, float v[3]) {
     }
 }
 
-static int read_vertex(uint32_t addr, uint32_t vtype, int tex_off, int col_off,
+/* Skinning: the position and normal become the weighted sum of what each
+ * bone matrix makes of them. 8- and 16-bit weights are unsigned, 1.0 being
+ * 128 and 32768. */
+static void skin(uint32_t a, uint32_t vtype, float p[3], float n[3]) {
+    float sp[3] = { 0, 0, 0 }, sn[3] = { 0, 0, 0 };
+    for (int b = 0; b < (int)VT_WCOUNT(vtype); b++) {
+        float w;
+        switch (VT_WEIGHT(vtype)) {
+        case 1:  w = (float)psp_read8(a + (uint32_t)b) / 128.0f; break;
+        case 2:  w = (float)psp_read16(a + (uint32_t)b * 2) / 32768.0f; break;
+        default: w = psp_read_f32(a + (uint32_t)b * 4); break;
+        }
+        if (w == 0) continue;
+        const float *B = g_xf.bone[b];
+        for (int r = 0; r < 3; r++) {
+            sp[r] += w * (B[r] * p[0] + B[3 + r] * p[1] + B[6 + r] * p[2] + B[9 + r]);
+            sn[r] += w * (B[r] * n[0] + B[3 + r] * n[1] + B[6 + r] * n[2]);
+        }
+    }
+    memcpy(p, sp, sizeof sp);
+    memcpy(n, sn, sizeof sn);
+}
+
+static int read_vertex(uint32_t addr, uint32_t vtype, int wgt_off, int tex_off, int col_off,
                        int nrm_off, int pos_off, psp_vertex *out) {
     float pos[3];
     /* Through mode reads 8/16-bit values as integers; transformed mode reads
@@ -511,11 +545,10 @@ static int read_vertex(uint32_t addr, uint32_t vtype, int tex_off, int col_off,
         out->z = VT_POS(vtype) == 2 ? (float)psp_read16(addr + (uint32_t)pos_off + 4) : pos[2];
         return 1;
     }
-    if (g_lt.enable) {
-        float n[3] = { 0, 0, 1 };
-        if (nrm_off >= 0) read3(addr + (uint32_t)nrm_off, (int)VT_NORMAL(vtype), 0, n);
-        out->rgba = light_vertex(pos, n, out->rgba);
-    }
+    float n[3] = { 0, 0, 1 };
+    if (nrm_off >= 0) read3(addr + (uint32_t)nrm_off, (int)VT_NORMAL(vtype), 0, n);
+    if (wgt_off >= 0) skin(addr + (uint32_t)wgt_off, vtype, pos, n);
+    if (g_lt.enable) out->rgba = light_vertex(pos, n, out->rgba);
     float sx, sy, sz;
     if (!transform(pos, &sx, &sy, &sz)) { out->behind = 1; g_xf.behind++; return 1; }
     out->x = (int)floorf(sx);
@@ -541,8 +574,8 @@ static void draw_prim(uint32_t type, uint32_t count) {
                 g_ds.atest, g_ds.clear, g_ds.ztest, g_ds.zfunc, g_ds.zwrite);
     if (!g_ge.vaddr) { g_unsupported += count; return; }
 
-    int tex_off = -1, col_off = -1, nrm_off = -1, pos_off = 0;
-    int stride = vertex_layout(g_ge.vtype, &tex_off, &col_off, &nrm_off, &pos_off);
+    int wgt_off = -1, tex_off = -1, col_off = -1, nrm_off = -1, pos_off = 0;
+    int stride = vertex_layout(g_ge.vtype, &wgt_off, &tex_off, &col_off, &nrm_off, &pos_off);
     if (!stride) { g_unsupported += count; return; }
 
     /* Indexed: the vertices are vaddr[index[i]], with 8- or 16-bit indices.
@@ -561,7 +594,7 @@ static void draw_prim(uint32_t type, uint32_t count) {
         else if (isz == 2) idx = psp_read16(g_ge.iaddr + n * 2);
         else if (isz == 4) idx = psp_read32(g_ge.iaddr + n * 4);
         if (!read_vertex(g_ge.vaddr + idx * (uint32_t)stride, g_ge.vtype,
-                         tex_off, col_off, nrm_off, pos_off, &v[n])) break;
+                         wgt_off, tex_off, col_off, nrm_off, pos_off, &v[n])) break;
     }
     /* The GE leaves its read pointer after what a primitive consumed, so the
      * next PRIM continues from there without a new VADDR (or IADDR). */
@@ -596,7 +629,12 @@ static void run_list(ge_queue *q) {
     g_ge.lists++;
 
     while (budget--) {
-        if (q->stall && q->list == q->stall) break;   /* caught up to the CPU */
+        /* Caught up to the CPU. Compared as physical addresses: a game may
+         * hand over the list and the stall through different cache mirrors
+         * (0x08.. and 0x48..), and an exact compare then never matched -- the
+         * GE ran on past the stall into the half-written rest of the buffer
+         * and executed what it found there (Bomberman, ULES00469). */
+        if (q->stall && ((q->list ^ q->stall) & GE_PHYS) == 0) break;
 
         uint32_t word = psp_read32(q->list);
         uint32_t cmd  = word >> 24;
@@ -676,6 +714,8 @@ static void run_list(ge_queue *q) {
             psp_render_current()->set_target(fb_vram(), g_ge.fbw, (int)g_psm);
             break;
 
+        case GE_BOFS:  g_xf.bi = (int)(arg % 96); break;
+        case GE_BONE:  if (g_xf.bi < 96) { g_xf.bone[g_xf.bi / 12][g_xf.bi % 12] = f24(arg); g_xf.bi++; } break;
         case GE_WMS:   g_xf.wi = (int)(arg & 0xF); break;
         case GE_WORLD: if (g_xf.wi < 12) g_xf.world[g_xf.wi++] = f24(arg); break;
         case GE_VMS:   g_xf.vi = (int)(arg & 0xF); break;

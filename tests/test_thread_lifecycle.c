@@ -37,7 +37,16 @@ static uint32_t create(void) {
     return id;
 }
 
-static void normal_entry(void) { stage++; psp_cpu.r[PSP_REG_V0] = 0x55; }
+static void normal_entry(void) {
+    /* $k0 is the thread pointer: a zeroed block above the thread's stack, as
+     * libc expects. Dirty it so a reused stack proves it is zeroed again. */
+    const uint32_t k0 = psp_cpu.r[PSP_REG_K0];
+    REQUIRE(k0 != 0 && psp_cpu.r[PSP_REG_SP] < k0);
+    REQUIRE(psp_read32(k0 + 4) == 0);
+    psp_write32(k0 + 4, 0xDEADBEEF);
+    stage++;
+    psp_cpu.r[PSP_REG_V0] = 0x55;
+}
 static void delete_entry(void) {
     stage++;
     call("sceKernelExitDeleteThread", 0x1234, 0, 0, 0);

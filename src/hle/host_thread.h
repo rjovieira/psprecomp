@@ -20,7 +20,14 @@ static void host_thread_error(void) {
 #include <process.h>
 #include <mmsystem.h>
 
+/* MinGW's GCC accepts __declspec(thread) and ignores it, with only a warning:
+ * every "thread-local" becomes one shared global, a new thread believes it
+ * already holds the CPU, and two guests run at once. */
+#ifdef _MSC_VER
 #define HOST_TLS __declspec(thread)
+#else
+#define HOST_TLS __thread
+#endif
 typedef HANDLE host_thread;
 typedef SRWLOCK host_mutex;
 typedef CONDITION_VARIABLE host_cond;

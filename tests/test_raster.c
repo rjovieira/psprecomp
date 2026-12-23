@@ -228,6 +228,51 @@ static void test_transformed_quad(void) {
     CHECK(pixel(300, 64) == 0, "top edge is at y=68: 0x%08X", pixel(300, 64));
 }
 
+/* Skinning: two float weights per vertex, bone 0 moving +0.5 in x and bone 1
+ * +0.5 in y (clip units). A quad weighted 1/0 lands right of centre, the same
+ * quad weighted 0.5/0.5 lands half as far right and half as far down. A
+ * skinned vertex used to be dropped whole -- every character in Bomberman. */
+static void test_skinning(void) {
+    /* VTYPE: float position, 2 float weights, transformed, no colour. */
+    const uint32_t vt = (3u << 7) | (3u << 9) | (1u << 14);
+    for (int pass = 0; pass < 2; pass++) {
+        psp_ge_reset();
+        clear_fb();
+        g_pc = 0;
+        cmd(0x10, (VERTS >> 8) & 0xFF0000);
+        cmd(0x9C, FB & 0xFFFFFF);
+        cmd(0x9D, ((FB >> 8) & 0xFF0000) | 480);
+        cmd(0x12, vt);
+        cmd(0x01, VERTS & 0xFFFFFF);
+        fcmd(0x42, 240.0f);  fcmd(0x43, -136.0f);
+        fcmd(0x45, 2048.0f); fcmd(0x46, 2048.0f);
+        cmd(0x4C, (2048 - 240) << 4);
+        cmd(0x4D, (2048 - 136) << 4);
+        cmd(0x55, 0xFFFFFF); cmd(0x58, 0xFF);           /* material colour: white */
+        cmd(0x2A, 0);
+        const float bones[24] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0.5f, 0, 0,
+                                  1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.5f, 0 };
+        for (int k = 0; k < 24; k++) fcmd(0x2B, bones[k]);
+        const float w0 = pass ? 0.5f : 1.0f, w1 = pass ? 0.5f : 0.0f;
+        const float q[4][2] = { { -0.1f, 0.1f }, { 0.1f, 0.1f }, { -0.1f, -0.1f }, { 0.1f, -0.1f } };
+        for (int i = 0; i < 4; i++) {
+            const uint32_t a = VERTS + (uint32_t)i * 20;
+            psp_write_f32(a, w0); psp_write_f32(a + 4, w1);
+            psp_write_f32(a + 8, q[i][0]); psp_write_f32(a + 12, q[i][1]); psp_write_f32(a + 16, 0);
+        }
+        cmd(0x04, (4u << 16) | 4);
+        end_list();
+        /* Clip x 0.5 is screen x 360; y +0.25 is screen y 102 (y grows down). */
+        if (pass == 0) {
+            CHECK(pixel(360, 136) != 0, "bone 0 alone: the quad is centred at (360,136)");
+            CHECK(pixel(240, 136) == 0, "and not at the centre");
+        } else {
+            CHECK(pixel(300, 102) != 0, "half of each bone: centred at (300,102)");
+            CHECK(pixel(360, 136) == 0, "and no longer at bone 0's place");
+        }
+    }
+}
+
 static void test_triangle_strip(void) {
     psp_ge_reset();
     clear_fb();
@@ -682,6 +727,7 @@ int main(void) {
     test_winding();
     test_clipping();
     test_transformed_quad();
+    test_skinning();
     test_triangle_strip();
     test_framebuffer_is_vram_relative();
     test_textured_sprite();

@@ -100,3 +100,22 @@ set_tests_properties(ctrl_latch PROPERTIES TIMEOUT 30)
 add_executable(test_hints test_hints.c)
 target_link_libraries(test_hints PRIVATE allegrex_core)
 add_test(NAME hints COMMAND test_hints)
+
+add_executable(test_deflt test_deflt.c)
+target_link_libraries(test_deflt PRIVATE psprecomp allegrex_core)
+add_test(NAME deflt COMMAND test_deflt)
+
+set(UTILITY_ROOT "${CMAKE_CURRENT_BINARY_DIR}/utility-root")
+file(MAKE_DIRECTORY "${UTILITY_ROOT}")
+add_executable(test_utility test_utility.c)
+target_link_libraries(test_utility PRIVATE psprecomp allegrex_core)
+add_test(NAME utility COMMAND test_utility "${UTILITY_ROOT}")
+
+add_executable(test_atrac test_atrac.c)
+target_link_libraries(test_atrac PRIVATE psprecomp allegrex_core)
+add_test(NAME atrac COMMAND test_atrac)
+
+find_package(Threads REQUIRED)
+add_executable(test_host_tls test_host_tls.c)
+target_link_libraries(test_host_tls PRIVATE Threads::Threads $<$<BOOL:${WIN32}>:winmm>)
+add_test(NAME host_tls COMMAND test_host_tls)

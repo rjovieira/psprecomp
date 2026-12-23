@@ -70,9 +70,14 @@ static void bad_access(uint32_t addr, int write, int width) {
                     N[i], psp_cpu.r[i], N[i+1], psp_cpu.r[i+1],
                     N[i+2], psp_cpu.r[i+2], N[i+3], psp_cpu.r[i+3]);
     }
-    if (psp_mem_bad_access < 32)
-        fprintf(stderr, "psprecomp: bad %s%d at 0x%08X (last fn 0x%08X)\n",
-                write ? "write" : "read", width * 8, addr, psp_trace_last());
+    /* After the first 32, one more each time the count doubles: a fault that
+     * starts late and repeats billions of times still names itself, in about
+     * thirty lines. */
+    const uint64_t n = psp_mem_bad_access;
+    if (n < 32 || (n & (n - 1)) == 0)
+        fprintf(stderr, "psprecomp: bad %s%d at 0x%08X (last fn 0x%08X)%s\n",
+                write ? "write" : "read", width * 8, addr, psp_trace_last(),
+                n < 32 ? "" : " -- one of many, see psp_mem_bad_access");
     psp_mem_bad_access++;
 }
 

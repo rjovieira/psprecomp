@@ -525,8 +525,14 @@ static void emit_simple(ectx *c, const a_insn *in, const char *ind) {
         if (isnan(v))      fprintf(f, "%spsp_vimm(%u, NAN);\n", ind, in->vd);
         else if (isinf(v)) fprintf(f, "%spsp_vimm(%u, %sINFINITY);\n",
                                    ind, in->vd, v < 0 ? "-" : "");
-        else               fprintf(f, "%spsp_vimm(%u, %.9gf);\n",
-                                   ind, in->vd, (double)v);
+        else {
+            /* `%g` prints a whole number with no point, and `0f` is not a C
+             * literal: give it one, so 0 is `0.f`. (Bomberman, ULES00469.) */
+            char num[40];
+            snprintf(num, sizeof num, "%.9g", (double)v);
+            if (!strpbrk(num, ".e")) strcat(num, ".");
+            fprintf(f, "%spsp_vimm(%u, %sf);\n", ind, in->vd, num);
+        }
         return;
     }
 
@@ -871,7 +877,11 @@ static void emit_function(ectx *c, const a_func *fn) {
                 fprintf(f, "          psp_call_guest_fn(psp_import_%08X, 0x%08Xu);\n", in.target, a + 8);
             else if (is_function(an, in.target))
                 fprintf(f, "          psp_call_guest_fn(psp_func_%08X, 0x%08Xu);\n", in.target, a + 8);
-            else if (owned_by(an, in.target, owner))
+            /* Only non-slot interior labels get a psp_at_ thunk (see the forward
+             * declarations); a link-branch into a delay slot -- data decoded as
+             * `bltzal`, in Bomberman -- goes through the table instead. */
+            else if (owned_by(an, in.target, owner) && in.target != owner &&
+                     c->is_label[widx(an, in.target)] && !c->is_slot[widx(an, in.target)])
                 fprintf(f, "          psp_call_guest_fn(psp_at_%08X, 0x%08Xu);\n", in.target, a + 8);
             else
                 fprintf(f, "          psp_call_guest_addr(0x%08Xu, 0x%08Xu);\n", in.target, a + 8);
